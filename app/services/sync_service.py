@@ -34,7 +34,9 @@ class SyncService:
         if since is not None:
             query = query.where(ClipboardItem.synced_at > from_unix_ms(since))
 
-        query = query.order_by(ClipboardItem.synced_at.asc(), ClipboardItem.id.asc()).limit(limit + 1)
+        query = query.order_by(
+            ClipboardItem.synced_at.asc(), ClipboardItem.id.asc()
+        ).limit(limit + 1)
         items = list(db.session.execute(query).scalars().all())
 
         has_more = len(items) > limit

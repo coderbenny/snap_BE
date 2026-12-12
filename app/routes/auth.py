@@ -101,7 +101,6 @@ def logout():
 @require_auth
 def me():
     user = g.current_user
-    sub = user.subscription
     return {
         'id': user.id,
         'email': user.email,
