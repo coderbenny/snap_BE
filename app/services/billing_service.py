@@ -1,7 +1,8 @@
 import hashlib
 import hmac
 import logging
-from datetime import datetime, timedelta
+import re
+from datetime import datetime, timedelta, timezone
 
 import requests
 from flask import current_app
@@ -10,6 +11,7 @@ from sqlalchemy.exc import IntegrityError
 
 from app.extensions import db
 from app.models.coupon import Coupon, CouponUse
+from app.models.payment_reference import PaymentReference
 from app.models.subscription import Subscription
 from app.models.user import User
 from app.services.sse_manager import sse_manager
@@ -22,6 +24,9 @@ _PAYSTACK_BASE = 'https://api.paystack.co'
 # Days added to now when expires_at is set from charge.success (before
 # subscription.create fires with the exact next_payment_date).
 _PROVISIONAL_EXPIRY_DAYS = 35
+
+# The reference is put into a Paystack URL that carries the secret key.
+_REFERENCE_RE = re.compile(r'[A-Za-z0-9_\-]{6,64}')
 
 
 class BillingService:
@@ -139,8 +144,7 @@ class BillingService:
     @staticmethod
     def verify_addon_transaction(user: User, reference: str) -> dict:
         """Verify a one-time addon payment and activate the addon."""
-        body = _paystack_get(f'/transaction/verify/{reference}')
-        d = body['data']
+        d = BillingService._fetch_own_transaction(user, reference)
 
         if d.get('status') != 'success':
             raise ValueError(f"Transaction not successful: {d.get('status')}")
@@ -336,10 +340,10 @@ class BillingService:
 
         This is the authoritative activation path for dev/staging where
         Paystack webhooks cannot reach localhost.  The webhook handler runs
-        the same logic, so concurrent updates are idempotent.
+        the same logic; whichever claims the reference first activates it, so
+        each payment activates a plan once.
         """
-        body = _paystack_get(f'/transaction/verify/{reference}')
-        d = body['data']
+        d = BillingService._fetch_own_transaction(user, reference)
 
         if d.get('status') != 'success':
             raise ValueError(f"Transaction not successful: {d.get('status')}")
@@ -361,32 +365,41 @@ class BillingService:
 
         # Activate the plan in the DB so the UI reflects immediately, even
         # when the Paystack webhook hasn't arrived yet (e.g. on localhost).
-        if tier and user.plan_tier != tier:
+        if tier:
             now = utcnow()
-            customer_code = (d.get('customer') or {}).get('customer_code')
+            # The period runs from the payment, not from this call, so an old
+            # reference (including one paid before references were recorded)
+            # cannot buy new time.
+            expires = BillingService._paid_at(d, now) + timedelta(days=_PROVISIONAL_EXPIRY_DAYS)
+            if expires <= now:
+                raise ValueError('This payment is too old to activate a plan')
 
-            sub = db.session.execute(
-                select(Subscription).where(Subscription.user_id == user.id)
-            ).scalar_one_or_none()
+            if BillingService._claim_reference(d.get('reference') or reference, user.id):
+                customer_code = (d.get('customer') or {}).get('customer_code')
+                sub = db.session.execute(
+                    select(Subscription).where(Subscription.user_id == user.id)
+                ).scalar_one_or_none()
 
-            if sub:
-                sub.tier = tier
-                sub.status = 'active'
-                sub.expires_at = now + timedelta(days=_PROVISIONAL_EXPIRY_DAYS)
-                if customer_code:
-                    sub.paystack_customer_code = customer_code
+                if sub:
+                    sub.tier = tier
+                    sub.status = 'active'
+                    sub.expires_at = max(sub.expires_at, expires)
+                    if customer_code:
+                        sub.paystack_customer_code = customer_code
+                else:
+                    db.session.add(Subscription(
+                        user_id=user.id,
+                        tier=tier,
+                        status='active',
+                        paystack_customer_code=customer_code,
+                        expires_at=expires,
+                    ))
+
+                user.plan_tier = tier
+                db.session.commit()
+                logger.info('Plan activated via verify: user=%s tier=%s', user.id, tier)
             else:
-                db.session.add(Subscription(
-                    user_id=user.id,
-                    tier=tier,
-                    status='active',
-                    paystack_customer_code=customer_code,
-                    expires_at=now + timedelta(days=_PROVISIONAL_EXPIRY_DAYS),
-                ))
-
-            user.plan_tier = tier
-            db.session.commit()
-            logger.info('Plan activated via verify: user=%s tier=%s', user.id, tier)
+                db.session.rollback()  # already activated once; reload the user
 
         # Record coupon use if one was applied (idempotent — skip if already recorded)
         coupon_id = (d.get('metadata') or {}).get('coupon_id')
@@ -397,7 +410,7 @@ class BillingService:
                 # The plan is already active; the webhook retries the record.
                 logger.exception('Failed to record coupon use: coupon=%s', coupon_id)
 
-        return {'status': d['status'], 'tier': tier or user.plan_tier, 'reference': reference}
+        return {'status': d['status'], 'tier': user.plan_tier, 'reference': reference}
 
     @staticmethod
     def get_portal_link(user: User) -> str:
@@ -471,33 +484,42 @@ class BillingService:
         if not user:
             return
 
-        now = utcnow()
-        sub = db.session.execute(
-            select(Subscription).where(Subscription.user_id == user.id)
-        ).scalar_one_or_none()
+        # Claim and activation commit together. If verify already claimed this
+        # payment, do not apply it again (the plan may have ended since).
+        reference = data.get('reference')
+        if not reference or BillingService._claim_reference(reference, user.id):
+            now = utcnow()
+            sub = db.session.execute(
+                select(Subscription).where(Subscription.user_id == user.id)
+            ).scalar_one_or_none()
 
-        if sub:
-            sub.tier = tier
-            sub.status = 'active'
-            sub.expires_at = now + timedelta(days=_PROVISIONAL_EXPIRY_DAYS)
-            if customer_code:
-                sub.paystack_customer_code = customer_code
+            if sub:
+                sub.tier = tier
+                sub.status = 'active'
+                sub.expires_at = now + timedelta(days=_PROVISIONAL_EXPIRY_DAYS)
+                if customer_code:
+                    sub.paystack_customer_code = customer_code
+            else:
+                db.session.add(Subscription(
+                    user_id=user.id,
+                    tier=tier,
+                    status='active',
+                    paystack_customer_code=customer_code,
+                    expires_at=now + timedelta(days=_PROVISIONAL_EXPIRY_DAYS),
+                ))
+
+            user.plan_tier = tier
+            db.session.commit()
+            sse_manager.publish(user.id, 'plan_changed', {'plan': tier})
         else:
-            db.session.add(Subscription(
-                user_id=user.id,
-                tier=tier,
-                status='active',
-                paystack_customer_code=customer_code,
-                expires_at=now + timedelta(days=_PROVISIONAL_EXPIRY_DAYS),
-            ))
-
-        user.plan_tier = tier
-        db.session.commit()
-        sse_manager.publish(user.id, 'plan_changed', {'plan': tier})
+            db.session.rollback()
 
         coupon_id = (data.get('metadata') or {}).get('coupon_id')
         if coupon_id:
             BillingService._record_coupon_use(coupon_id, user.id, tier)
+
+        if user.plan_tier != tier:
+            return  # a late copy of a payment that no longer applies
 
         try:
             from app.services.email_service import EmailService
@@ -610,6 +632,48 @@ class BillingService:
             sse_manager.publish(user_id, 'addon_activated', {'addon': addon})
 
     # ── Helpers ───────────────────────────────────────────────────────────────
+
+    @staticmethod
+    def _fetch_own_transaction(user: User, reference: str) -> dict:
+        """Fetch a transaction from Paystack, refusing one that is not the caller's."""
+        if not _REFERENCE_RE.fullmatch(reference):
+            raise ValueError('Invalid reference')
+
+        d = _paystack_get(f'/transaction/verify/{reference}')['data']
+
+        # metadata.user_id is set by us at initialize, so it decides when
+        # present. The customer email is the fallback when it is not.
+        metadata = d.get('metadata')
+        owner = metadata.get('user_id') if isinstance(metadata, dict) else None
+        if owner:
+            is_owner = owner == user.id
+        else:
+            email = (d.get('customer') or {}).get('email') or ''
+            is_owner = email.lower() == user.email.lower()
+        if not is_owner:
+            raise ValueError('Reference does not belong to this account')
+        return d
+
+    @staticmethod
+    def _claim_reference(reference: str, user_id: str) -> bool:
+        """Record a payment as used. False if it already was. Does not commit."""
+        try:
+            with db.session.begin_nested():
+                db.session.add(PaymentReference(reference=reference, user_id=user_id))
+        except IntegrityError:
+            return False
+        return True
+
+    @staticmethod
+    def _paid_at(transaction: dict, default: datetime) -> datetime:
+        """The payment time as naive UTC, or `default` if Paystack sent none."""
+        raw = transaction.get('paid_at') or transaction.get('paidAt')
+        if not raw:
+            return default
+        paid = datetime.fromisoformat(raw.replace('Z', '+00:00'))
+        if paid.tzinfo:
+            paid = paid.astimezone(timezone.utc).replace(tzinfo=None)
+        return paid
 
     @staticmethod
     def _record_coupon_use(coupon_id: str, user_id: str, tier: str) -> None:
