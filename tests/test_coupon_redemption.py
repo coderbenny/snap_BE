@@ -42,8 +42,12 @@ def _redeem(user, code='FREE100', tier='pro'):
 
 
 @pytest.fixture(autouse=True)
-def plans(app):
-    app.config['PAYSTACK_PLANS'] = {'pro': 'PLN_pro', 'pro_ai': 'PLN_ai', 'team': 'PLN_team'}
+def plans(app, monkeypatch):
+    # The app is session-scoped: restore the real codes after each test.
+    monkeypatch.setitem(
+        app.config, 'PAYSTACK_PLANS',
+        {'pro': 'PLN_pro', 'pro_ai': 'PLN_ai', 'team': 'PLN_team'},
+    )
 
 
 class TestReuse:

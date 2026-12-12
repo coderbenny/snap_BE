@@ -391,7 +391,11 @@ class BillingService:
         # Record coupon use if one was applied (idempotent — skip if already recorded)
         coupon_id = (d.get('metadata') or {}).get('coupon_id')
         if coupon_id and tier:
-            BillingService._record_coupon_use(coupon_id, user.id, tier)
+            try:
+                BillingService._record_coupon_use(coupon_id, user.id, tier)
+            except Exception:
+                # The plan is already active; the webhook retries the record.
+                logger.exception('Failed to record coupon use: coupon=%s', coupon_id)
 
         return {'status': d['status'], 'tier': tier or user.plan_tier, 'reference': reference}
 
@@ -431,10 +435,7 @@ class BillingService:
         }
         handler = handlers.get(event_type)
         if handler:
-            try:
-                handler(data)
-            except Exception:
-                logger.exception('Error handling Paystack event %s', event_type)
+            handler(data)  # errors propagate so the delivery is retried
 
     # ── Event handlers ────────────────────────────────────────────────────────
 
@@ -455,10 +456,13 @@ class BillingService:
         customer_code = customer.get('customer_code')
         tier = BillingService._tier_from_plan_code(plan_code)
 
-        if not email or not tier:
-            logger.warning(
-                'charge.success: unresolvable email=%s or plan_code=%s', email, plan_code
-            )
+        if not tier:
+            # Money was taken for a plan we cannot map (usually config). Fail
+            # so it is recorded and redelivered instead of silently dropped.
+            raise RuntimeError(f'charge.success: unknown plan_code={plan_code}')
+
+        if not email:
+            logger.warning('charge.success: no customer email, plan_code=%s', plan_code)
             return
 
         user = db.session.execute(
@@ -522,7 +526,9 @@ class BillingService:
             select(Subscription).where(Subscription.user_id == user.id)
         ).scalar_one_or_none()
         if not sub:
-            return
+            # Delivered before charge.success was applied. Dropping it would
+            # lose the subscription code, so ask for a redelivery.
+            raise RuntimeError('subscription.create before activation')
 
         sub.paystack_sub_code = sub_code
         if customer_code:
@@ -627,7 +633,7 @@ class BillingService:
             db.session.rollback()  # already recorded (verify + webhook both fire)
         except Exception:
             db.session.rollback()
-            logger.exception('Failed to record coupon use: coupon=%s user=%s', coupon_id, user_id)
+            raise
 
     @staticmethod
     def _tier_from_plan_code(plan_code: str) -> str | None:
