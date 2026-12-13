@@ -15,9 +15,11 @@ webhooks_bp = Blueprint('webhooks', __name__, url_prefix='/webhooks')
 @webhooks_bp.post('/paystack')
 def paystack_webhook():
     raw_body = request.get_data()
-    signature = request.headers.get('x-paystack-signature', '')
-
-    if not BillingService.verify_webhook_signature(raw_body, signature):
+    if not BillingService.verify_webhook_signature(
+        raw_body,
+        signed_header=request.headers.get('Paystack-Signature', ''),
+        legacy_signature=request.headers.get('x-paystack-signature', ''),
+    ):
         return bad_request('Invalid signature')
 
     try:
