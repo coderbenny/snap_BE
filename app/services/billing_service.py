@@ -2,6 +2,7 @@ import hashlib
 import hmac
 import logging
 import re
+import time
 from datetime import datetime, timedelta, timezone
 
 import requests
@@ -27,6 +28,35 @@ _PROVISIONAL_EXPIRY_DAYS = 35
 
 # The reference is put into a Paystack URL that carries the secret key.
 _REFERENCE_RE = re.compile(r'[A-Za-z0-9_\-]{6,64}')
+
+
+# Paystack's replay window for Paystack-Signature, in seconds. Retries are
+# signed again with a new timestamp.
+_SIGNATURE_TOLERANCE_SECONDS = 300
+
+
+def _hmac_sha512(secret: str, message: bytes) -> bytes:
+    return hmac.new(secret.encode(), message, hashlib.sha512).hexdigest().encode()
+
+
+def _signed_header_matches(raw_body: bytes, header: str, secret: str) -> bool:
+    """Check `t=<unix>,v1=<key id>:<hex>[,v1=...]`.
+
+    There are two v1 entries while a secret is being rotated.
+    """
+    fields = [part.strip().partition('=') for part in header.split(',')]
+    timestamp = next((value for name, _, value in fields if name == 't'), '')
+    if not re.fullmatch(r'[0-9]{1,12}', timestamp):
+        return False
+    if abs(time.time() - int(timestamp)) > _SIGNATURE_TOLERANCE_SECONDS:
+        return False
+
+    expected = _hmac_sha512(secret, timestamp.encode() + b'.' + raw_body)
+    return any(
+        hmac.compare_digest(expected, value.partition(':')[2].encode())
+        for name, _, value in fields
+        if name == 'v1'
+    )
 
 
 class BillingService:
@@ -426,17 +456,28 @@ class BillingService:
         return data['data']['link']
 
     @staticmethod
-    def verify_webhook_signature(raw_body: bytes, signature: str) -> bool:
-        secret = current_app.config.get('PAYSTACK_WEBHOOK_SECRET', '')
-        if not secret:
-            logger.error('PAYSTACK_WEBHOOK_SECRET is not set — rejecting all webhooks')
+    def verify_webhook_signature(
+        raw_body: bytes, signed_header: str, legacy_signature: str
+    ) -> bool:
+        """Accept either of Paystack's two webhook signatures.
+
+        `Paystack-Signature` is keyed with the dashboard's whsec_ signing secret;
+        the older `x-paystack-signature` with the API secret key.
+        """
+        webhook_secret = current_app.config.get('PAYSTACK_WEBHOOK_SECRET', '')
+        api_key = current_app.config.get('PAYSTACK_SECRET_KEY', '')
+        if not webhook_secret and not api_key:
+            logger.error('No Paystack secret is set — rejecting all webhooks')
             return False
-        expected = hmac.new(
-            key=secret.encode(),
-            msg=raw_body,
-            digestmod=hashlib.sha512,
-        ).hexdigest()
-        return hmac.compare_digest(expected, signature)
+
+        if webhook_secret and _signed_header_matches(raw_body, signed_header, webhook_secret):
+            return True
+        # PAYSTACK_WEBHOOK_SECRET is tried too: older setups put the API key there.
+        return any(
+            hmac.compare_digest(_hmac_sha512(secret, raw_body), legacy_signature.encode())
+            for secret in (api_key, webhook_secret)
+            if secret
+        )
 
     @staticmethod
     def handle_event(event_type: str, data: dict) -> None:
