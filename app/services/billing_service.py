@@ -1,14 +1,18 @@
 import hashlib
 import hmac
 import logging
-from datetime import datetime, timedelta
+import re
+import time
+from datetime import datetime, timedelta, timezone
 
 import requests
 from flask import current_app
-from sqlalchemy import select
+from sqlalchemy import or_, select, update
+from sqlalchemy.exc import IntegrityError
 
 from app.extensions import db
 from app.models.coupon import Coupon, CouponUse
+from app.models.payment_reference import PaymentReference
 from app.models.subscription import Subscription
 from app.models.user import User
 from app.services.sse_manager import sse_manager
@@ -21,6 +25,38 @@ _PAYSTACK_BASE = 'https://api.paystack.co'
 # Days added to now when expires_at is set from charge.success (before
 # subscription.create fires with the exact next_payment_date).
 _PROVISIONAL_EXPIRY_DAYS = 35
+
+# The reference is put into a Paystack URL that carries the secret key.
+_REFERENCE_RE = re.compile(r'[A-Za-z0-9_\-]{6,64}')
+
+
+# Paystack's replay window for Paystack-Signature, in seconds. Retries are
+# signed again with a new timestamp.
+_SIGNATURE_TOLERANCE_SECONDS = 300
+
+
+def _hmac_sha512(secret: str, message: bytes) -> bytes:
+    return hmac.new(secret.encode(), message, hashlib.sha512).hexdigest().encode()
+
+
+def _signed_header_matches(raw_body: bytes, header: str, secret: str) -> bool:
+    """Check `t=<unix>,v1=<key id>:<hex>[,v1=...]`.
+
+    There are two v1 entries while a secret is being rotated.
+    """
+    fields = [part.strip().partition('=') for part in header.split(',')]
+    timestamp = next((value for name, _, value in fields if name == 't'), '')
+    if not re.fullmatch(r'[0-9]{1,12}', timestamp):
+        return False
+    if abs(time.time() - int(timestamp)) > _SIGNATURE_TOLERANCE_SECONDS:
+        return False
+
+    expected = _hmac_sha512(secret, timestamp.encode() + b'.' + raw_body)
+    return any(
+        hmac.compare_digest(expected, value.partition(':')[2].encode())
+        for name, _, value in fields
+        if name == 'v1'
+    )
 
 
 class BillingService:
@@ -138,8 +174,7 @@ class BillingService:
     @staticmethod
     def verify_addon_transaction(user: User, reference: str) -> dict:
         """Verify a one-time addon payment and activate the addon."""
-        body = _paystack_get(f'/transaction/verify/{reference}')
-        d = body['data']
+        d = BillingService._fetch_own_transaction(user, reference)
 
         if d.get('status') != 'success':
             raise ValueError(f"Transaction not successful: {d.get('status')}")
@@ -191,7 +226,7 @@ class BillingService:
 
         if coupon_code:
             coupon = BillingService._validate_coupon_for_tier(
-                coupon_code.strip().upper(), tier
+                coupon_code.strip().upper(), tier, user.id
             )
             if coupon.discount_type == 'percentage':
                 discount = int(original_amount * coupon.discount_value / 100)
@@ -242,25 +277,53 @@ class BillingService:
             select(Subscription).where(Subscription.user_id == user.id)
         ).scalar_one_or_none()
 
-        if sub:
-            sub.tier = tier
-            sub.status = 'active'
-            sub.expires_at = expires
-            # Clear any stale Paystack codes so the portal endpoint doesn't
-            # try to look up a subscription that was never created.
-            sub.paystack_sub_code = None
-        else:
-            db.session.add(Subscription(
-                user_id=user.id,
-                tier=tier,
-                status='active',
-                expires_at=expires,
-            ))
+        # Never replace a live Paystack subscription: Paystack would keep
+        # charging while our record no longer matches its webhooks.
+        if (
+            sub
+            and sub.paystack_sub_code
+            and sub.status in ('active', 'past_due', 'trialing')
+        ):
+            raise ValueError(
+                'You already have an active subscription. '
+                'Cancel it before redeeming a free coupon.'
+            )
 
-        user.plan_tier = tier
-        db.session.commit()
+        # Everything below commits once, or not at all.
+        try:
+            # Atomic slot claim: the limit is enforced by the UPDATE itself,
+            # not by a possibly stale read done earlier.
+            claimed = db.session.execute(
+                update(Coupon)
+                .where(
+                    Coupon.id == coupon.id,
+                    or_(Coupon.max_uses.is_(None), Coupon.current_uses < Coupon.max_uses),
+                )
+                .values(current_uses=Coupon.current_uses + 1)
+            ).rowcount
+            if claimed != 1:
+                raise ValueError('This coupon has reached its usage limit')
 
-        BillingService._record_coupon_use(coupon.id, user.id, tier)
+            db.session.add(CouponUse(coupon_id=coupon.id, user_id=user.id, tier=tier))
+
+            if sub:
+                sub.tier = tier
+                sub.status = 'active'
+                sub.expires_at = expires
+                sub.paystack_sub_code = None
+            else:
+                db.session.add(Subscription(
+                    user_id=user.id, tier=tier, status='active', expires_at=expires,
+                ))
+            user.plan_tier = tier
+            db.session.commit()
+        except IntegrityError:
+            db.session.rollback()  # UNIQUE(coupon_id, user_id): concurrent repeat
+            raise ValueError('You have already used this coupon')
+        except Exception:
+            db.session.rollback()
+            raise
+
         sse_manager.publish(user.id, 'plan_changed', {'plan': tier})
         logger.info(
             'Free-coupon subscription activated: user=%s tier=%s expires=%s',
@@ -274,7 +337,7 @@ class BillingService:
             logger.exception('Failed to send subscription email to %s', user.email)
 
     @staticmethod
-    def _validate_coupon_for_tier(code: str, tier: str) -> 'Coupon':
+    def _validate_coupon_for_tier(code: str, tier: str, user_id: str | None = None) -> 'Coupon':
         """Validate a coupon server-side and return it. Raises ValueError on any failure."""
         coupon = db.session.execute(
             select(Coupon).where(Coupon.code == code)
@@ -292,6 +355,12 @@ class BillingService:
             raise ValueError('This coupon has reached its usage limit')
         if coupon.tier_restriction and coupon.tier_restriction != tier:
             raise ValueError(f'This coupon is only valid for the {coupon.tier_restriction} plan')
+        if user_id and db.session.execute(
+            select(CouponUse.id).where(
+                CouponUse.coupon_id == coupon.id, CouponUse.user_id == user_id
+            )
+        ).first():
+            raise ValueError('You have already used this coupon')
 
         return coupon
 
@@ -301,10 +370,10 @@ class BillingService:
 
         This is the authoritative activation path for dev/staging where
         Paystack webhooks cannot reach localhost.  The webhook handler runs
-        the same logic, so concurrent updates are idempotent.
+        the same logic; whichever claims the reference first activates it, so
+        each payment activates a plan once.
         """
-        body = _paystack_get(f'/transaction/verify/{reference}')
-        d = body['data']
+        d = BillingService._fetch_own_transaction(user, reference)
 
         if d.get('status') != 'success':
             raise ValueError(f"Transaction not successful: {d.get('status')}")
@@ -326,10 +395,141 @@ class BillingService:
 
         # Activate the plan in the DB so the UI reflects immediately, even
         # when the Paystack webhook hasn't arrived yet (e.g. on localhost).
-        if tier and user.plan_tier != tier:
+        if tier:
             now = utcnow()
-            customer_code = (d.get('customer') or {}).get('customer_code')
+            # The period runs from the payment, not from this call, so an old
+            # reference (including one paid before references were recorded)
+            # cannot buy new time.
+            expires = BillingService._paid_at(d, now) + timedelta(days=_PROVISIONAL_EXPIRY_DAYS)
+            if expires <= now:
+                raise ValueError('This payment is too old to activate a plan')
 
+            if BillingService._claim_reference(d.get('reference') or reference, user.id):
+                customer_code = (d.get('customer') or {}).get('customer_code')
+                sub = db.session.execute(
+                    select(Subscription).where(Subscription.user_id == user.id)
+                ).scalar_one_or_none()
+
+                if sub:
+                    sub.tier = tier
+                    sub.status = 'active'
+                    sub.expires_at = max(sub.expires_at, expires)
+                    if customer_code:
+                        sub.paystack_customer_code = customer_code
+                else:
+                    db.session.add(Subscription(
+                        user_id=user.id,
+                        tier=tier,
+                        status='active',
+                        paystack_customer_code=customer_code,
+                        expires_at=expires,
+                    ))
+
+                user.plan_tier = tier
+                db.session.commit()
+                logger.info('Plan activated via verify: user=%s tier=%s', user.id, tier)
+            else:
+                db.session.rollback()  # already activated once; reload the user
+
+        # Record coupon use if one was applied (idempotent — skip if already recorded)
+        coupon_id = (d.get('metadata') or {}).get('coupon_id')
+        if coupon_id and tier:
+            try:
+                BillingService._record_coupon_use(coupon_id, user.id, tier)
+            except Exception:
+                # The plan is already active; the webhook retries the record.
+                logger.exception('Failed to record coupon use: coupon=%s', coupon_id)
+
+        return {'status': d['status'], 'tier': user.plan_tier, 'reference': reference}
+
+    @staticmethod
+    def get_portal_link(user: User) -> str:
+        """Return the Paystack subscription management link for the user."""
+        sub = db.session.execute(
+            select(Subscription).where(Subscription.user_id == user.id)
+        ).scalar_one_or_none()
+
+        if not sub or not sub.paystack_sub_code:
+            raise LookupError('No active subscription found')
+
+        data = _paystack_get(f'/subscription/{sub.paystack_sub_code}/manage/link')
+        return data['data']['link']
+
+    @staticmethod
+    def verify_webhook_signature(
+        raw_body: bytes, signed_header: str, legacy_signature: str
+    ) -> bool:
+        """Accept either of Paystack's two webhook signatures.
+
+        `Paystack-Signature` is keyed with the dashboard's whsec_ signing secret;
+        the older `x-paystack-signature` with the API secret key.
+        """
+        webhook_secret = current_app.config.get('PAYSTACK_WEBHOOK_SECRET', '')
+        api_key = current_app.config.get('PAYSTACK_SECRET_KEY', '')
+        if not webhook_secret and not api_key:
+            logger.error('No Paystack secret is set — rejecting all webhooks')
+            return False
+
+        if webhook_secret and _signed_header_matches(raw_body, signed_header, webhook_secret):
+            return True
+        # PAYSTACK_WEBHOOK_SECRET is tried too: older setups put the API key there.
+        return any(
+            hmac.compare_digest(_hmac_sha512(secret, raw_body), legacy_signature.encode())
+            for secret in (api_key, webhook_secret)
+            if secret
+        )
+
+    @staticmethod
+    def handle_event(event_type: str, data: dict) -> None:
+        handlers = {
+            'charge.success': BillingService._on_charge_success,
+            'subscription.create': BillingService._on_subscription_create,
+            'subscription.disable': BillingService._on_subscription_disable,
+            'invoice.payment_failed': BillingService._on_invoice_payment_failed,
+        }
+        handler = handlers.get(event_type)
+        if handler:
+            handler(data)  # errors propagate so the delivery is retried
+
+    # ── Event handlers ────────────────────────────────────────────────────────
+
+    @staticmethod
+    def _on_charge_success(data: dict) -> None:
+        metadata = data.get('metadata') or {}
+        addon = metadata.get('addon')
+        if addon == 'file_transfer':
+            BillingService._on_addon_charge_success(data, addon)
+            return
+
+        plan_code = (data.get('plan') or {}).get('plan_code')
+        if not plan_code:
+            return  # one-time charge with no recognised addon — ignore
+
+        customer = data.get('customer') or {}
+        email = (customer.get('email') or '').lower()
+        customer_code = customer.get('customer_code')
+        tier = BillingService._tier_from_plan_code(plan_code)
+
+        if not tier:
+            # Money was taken for a plan we cannot map (usually config). Fail
+            # so it is recorded and redelivered instead of silently dropped.
+            raise RuntimeError(f'charge.success: unknown plan_code={plan_code}')
+
+        if not email:
+            logger.warning('charge.success: no customer email, plan_code=%s', plan_code)
+            return
+
+        user = db.session.execute(
+            select(User).where(User.email == email)
+        ).scalar_one_or_none()
+        if not user:
+            return
+
+        # Claim and activation commit together. If verify already claimed this
+        # payment, do not apply it again (the plan may have ended since).
+        reference = data.get('reference')
+        if not reference or BillingService._claim_reference(reference, user.id):
+            now = utcnow()
             sub = db.session.execute(
                 select(Subscription).where(Subscription.user_id == user.id)
             ).scalar_one_or_none()
@@ -351,114 +551,16 @@ class BillingService:
 
             user.plan_tier = tier
             db.session.commit()
-            logger.info('Plan activated via verify: user=%s tier=%s', user.id, tier)
-
-        # Record coupon use if one was applied (idempotent — skip if already recorded)
-        coupon_id = (d.get('metadata') or {}).get('coupon_id')
-        if coupon_id and tier:
-            BillingService._record_coupon_use(coupon_id, user.id, tier)
-
-        return {'status': d['status'], 'tier': tier or user.plan_tier, 'reference': reference}
-
-    @staticmethod
-    def get_portal_link(user: User) -> str:
-        """Return the Paystack subscription management link for the user."""
-        sub = db.session.execute(
-            select(Subscription).where(Subscription.user_id == user.id)
-        ).scalar_one_or_none()
-
-        if not sub or not sub.paystack_sub_code:
-            raise LookupError('No active subscription found')
-
-        data = _paystack_get(f'/subscription/{sub.paystack_sub_code}/manage/link')
-        return data['data']['link']
-
-    @staticmethod
-    def verify_webhook_signature(raw_body: bytes, signature: str) -> bool:
-        secret = current_app.config.get('PAYSTACK_WEBHOOK_SECRET', '')
-        if not secret:
-            logger.error('PAYSTACK_WEBHOOK_SECRET is not set — rejecting all webhooks')
-            return False
-        expected = hmac.new(
-            key=secret.encode(),
-            msg=raw_body,
-            digestmod=hashlib.sha512,
-        ).hexdigest()
-        return hmac.compare_digest(expected, signature)
-
-    @staticmethod
-    def handle_event(event_type: str, data: dict) -> None:
-        handlers = {
-            'charge.success': BillingService._on_charge_success,
-            'subscription.create': BillingService._on_subscription_create,
-            'subscription.disable': BillingService._on_subscription_disable,
-            'invoice.payment_failed': BillingService._on_invoice_payment_failed,
-        }
-        handler = handlers.get(event_type)
-        if handler:
-            try:
-                handler(data)
-            except Exception:
-                logger.exception('Error handling Paystack event %s', event_type)
-
-    # ── Event handlers ────────────────────────────────────────────────────────
-
-    @staticmethod
-    def _on_charge_success(data: dict) -> None:
-        metadata = data.get('metadata') or {}
-        addon = metadata.get('addon')
-        if addon == 'file_transfer':
-            BillingService._on_addon_charge_success(data, addon)
-            return
-
-        plan_code = (data.get('plan') or {}).get('plan_code')
-        if not plan_code:
-            return  # one-time charge with no recognised addon — ignore
-
-        customer = data.get('customer') or {}
-        email = (customer.get('email') or '').lower()
-        customer_code = customer.get('customer_code')
-        tier = BillingService._tier_from_plan_code(plan_code)
-
-        if not email or not tier:
-            logger.warning(
-                'charge.success: unresolvable email=%s or plan_code=%s', email, plan_code
-            )
-            return
-
-        user = db.session.execute(
-            select(User).where(User.email == email)
-        ).scalar_one_or_none()
-        if not user:
-            return
-
-        now = utcnow()
-        sub = db.session.execute(
-            select(Subscription).where(Subscription.user_id == user.id)
-        ).scalar_one_or_none()
-
-        if sub:
-            sub.tier = tier
-            sub.status = 'active'
-            sub.expires_at = now + timedelta(days=_PROVISIONAL_EXPIRY_DAYS)
-            if customer_code:
-                sub.paystack_customer_code = customer_code
+            sse_manager.publish(user.id, 'plan_changed', {'plan': tier})
         else:
-            db.session.add(Subscription(
-                user_id=user.id,
-                tier=tier,
-                status='active',
-                paystack_customer_code=customer_code,
-                expires_at=now + timedelta(days=_PROVISIONAL_EXPIRY_DAYS),
-            ))
-
-        user.plan_tier = tier
-        db.session.commit()
-        sse_manager.publish(user.id, 'plan_changed', {'plan': tier})
+            db.session.rollback()
 
         coupon_id = (data.get('metadata') or {}).get('coupon_id')
         if coupon_id:
             BillingService._record_coupon_use(coupon_id, user.id, tier)
+
+        if user.plan_tier != tier:
+            return  # a late copy of a payment that no longer applies
 
         try:
             from app.services.email_service import EmailService
@@ -487,7 +589,9 @@ class BillingService:
             select(Subscription).where(Subscription.user_id == user.id)
         ).scalar_one_or_none()
         if not sub:
-            return
+            # Delivered before charge.success was applied. Dropping it would
+            # lose the subscription code, so ask for a redelivery.
+            raise RuntimeError('subscription.create before activation')
 
         sub.paystack_sub_code = sub_code
         if customer_code:
@@ -571,28 +675,70 @@ class BillingService:
     # ── Helpers ───────────────────────────────────────────────────────────────
 
     @staticmethod
-    def _record_coupon_use(coupon_id: str, user_id: str, tier: str) -> None:
-        """Increment coupon.current_uses and write a CouponUse row. Idempotent."""
+    def _fetch_own_transaction(user: User, reference: str) -> dict:
+        """Fetch a transaction from Paystack, refusing one that is not the caller's."""
+        if not _REFERENCE_RE.fullmatch(reference):
+            raise ValueError('Invalid reference')
+
+        d = _paystack_get(f'/transaction/verify/{reference}')['data']
+
+        # metadata.user_id is set by us at initialize, so it decides when
+        # present. The customer email is the fallback when it is not.
+        metadata = d.get('metadata')
+        owner = metadata.get('user_id') if isinstance(metadata, dict) else None
+        if owner:
+            is_owner = owner == user.id
+        else:
+            email = (d.get('customer') or {}).get('email') or ''
+            is_owner = email.lower() == user.email.lower()
+        if not is_owner:
+            raise ValueError('Reference does not belong to this account')
+        return d
+
+    @staticmethod
+    def _claim_reference(reference: str, user_id: str) -> bool:
+        """Record a payment as used. False if it already was. Does not commit."""
         try:
-            existing = db.session.execute(
-                select(CouponUse).where(
-                    CouponUse.coupon_id == coupon_id,
-                    CouponUse.user_id == user_id,
+            with db.session.begin_nested():
+                db.session.add(PaymentReference(reference=reference, user_id=user_id))
+        except IntegrityError:
+            return False
+        return True
+
+    @staticmethod
+    def _paid_at(transaction: dict, default: datetime) -> datetime:
+        """The payment time as naive UTC, or `default` if Paystack sent none."""
+        raw = transaction.get('paid_at') or transaction.get('paidAt')
+        if not raw:
+            return default
+        paid = datetime.fromisoformat(raw.replace('Z', '+00:00'))
+        if paid.tzinfo:
+            paid = paid.astimezone(timezone.utc).replace(tzinfo=None)
+        return paid
+
+    @staticmethod
+    def _record_coupon_use(coupon_id: str, user_id: str, tier: str) -> None:
+        """Write a CouponUse row and bump current_uses. Idempotent.
+
+        Used after a paid checkout (verify and webhook both call it). The
+        payment already happened, so the usage limit is not enforced here.
+        """
+        try:
+            with db.session.begin_nested():
+                db.session.add(CouponUse(coupon_id=coupon_id, user_id=user_id, tier=tier))
+                db.session.flush()  # raises IntegrityError on a repeat
+                db.session.execute(
+                    update(Coupon)
+                    .where(Coupon.id == coupon_id)
+                    .values(current_uses=Coupon.current_uses + 1)
                 )
-            ).scalar_one_or_none()
-            if existing:
-                return  # already recorded (verify + webhook both fire)
-
-            coupon = db.session.get(Coupon, coupon_id)
-            if not coupon:
-                return
-
-            db.session.add(CouponUse(coupon_id=coupon_id, user_id=user_id, tier=tier))
-            coupon.current_uses += 1
             db.session.commit()
             logger.info('Coupon use recorded: coupon=%s user=%s tier=%s', coupon_id, user_id, tier)
+        except IntegrityError:
+            db.session.rollback()  # already recorded (verify + webhook both fire)
         except Exception:
-            logger.exception('Failed to record coupon use: coupon=%s user=%s', coupon_id, user_id)
+            db.session.rollback()
+            raise
 
     @staticmethod
     def _tier_from_plan_code(plan_code: str) -> str | None:

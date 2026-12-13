@@ -22,3 +22,10 @@ htmlcov/
 dist/
 build/
 *.egg-info/
+
+# written on the server by scripts/apply-nginx.sh
+nginx/.rendered.conf
+nginx/.domain
+nginx/.live-path
+nginx/.installed.sha256
+nginx/backups/

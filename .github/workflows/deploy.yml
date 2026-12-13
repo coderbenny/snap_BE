@@ -130,3 +130,26 @@ jobs:
             docker image prune -f \
               --filter "label=com.docker.compose.project=$COMPOSE_PROJECT" \
               || true
+
+      # nginx comes after the app, so a problem here fails the run without
+      # holding back the release.
+      - uses: actions/checkout@v4
+
+      - name: Copy nginx config to server
+        uses: appleboy/scp-action@v0.1.7
+        with:
+          host: ${{ secrets.SERVER_IP }}
+          username: ${{ secrets.SERVER_USERNAME }}
+          password: ${{ secrets.SERVER_PASSWORD }}
+          source: "nginx/nginx.conf,scripts/apply-nginx.sh"
+          target: ${{ env.DEPLOY_PATH }}
+          overwrite: true
+
+      - name: Apply nginx config
+        uses: appleboy/ssh-action@v1.0.3
+        with:
+          host: ${{ secrets.SERVER_IP }}
+          username: ${{ secrets.SERVER_USERNAME }}
+          password: ${{ secrets.SERVER_PASSWORD }}
+          script: |
+            API_DOMAIN="${{ secrets.API_DOMAIN }}" bash "${{ env.DEPLOY_PATH }}/scripts/apply-nginx.sh"

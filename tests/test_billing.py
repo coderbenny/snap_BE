@@ -83,11 +83,13 @@ def send_webhook(client, payload: dict):
     )
 
 
-def charge_success_payload(email=VALID_EMAIL, plan_code='PLN_test_pro', customer_code='CUS_test'):
+def charge_success_payload(
+    email=VALID_EMAIL, plan_code='PLN_test_pro', customer_code='CUS_test', reference='ref_test123'
+):
     return {
         'event': 'charge.success',
         'data': {
-            'reference': 'ref_test123',
+            'reference': reference,
             'status': 'success',
             'customer': {'email': email, 'customer_code': customer_code},
             'plan': {'plan_code': plan_code},
@@ -340,7 +342,8 @@ class TestWebhook:
     def test_charge_success_updates_existing_subscription(self, client, app):
         register_and_login(client)
         send_webhook(client, charge_success_payload(plan_code='PLN_test_pro'))
-        send_webhook(client, charge_success_payload(plan_code='PLN_test_pro_ai'))
+        upgrade = charge_success_payload(plan_code='PLN_test_pro_ai', reference='ref_upgrade')
+        send_webhook(client, upgrade)
 
         sub = get_subscription(app)
         assert sub['tier'] == 'pro_ai'
