@@ -1,10 +1,34 @@
+import os
+
 import pytest
 from sqlalchemy import select
+from sqlalchemy.engine import make_url
 
 from app import create_app
+from app.config import TestingConfig
 from app.extensions import db as _db
 from app.models.user import User
 from app.utils.time import utcnow
+
+# The suite runs on in-memory SQLite unless TEST_DATABASE_URL names a throwaway
+# MySQL database. Production is MySQL, so CI runs both.
+TEST_DATABASE_URL = os.environ.get('TEST_DATABASE_URL')
+if TEST_DATABASE_URL:
+    # The suite drops every table when it ends.
+    if 'test' not in (make_url(TEST_DATABASE_URL).database or ''):
+        raise RuntimeError('TEST_DATABASE_URL must name a database containing "test"')
+    TestingConfig.SQLALCHEMY_DATABASE_URI = TEST_DATABASE_URL
+    TestingConfig.SQLALCHEMY_ENGINE_OPTIONS = {'isolation_level': 'READ COMMITTED'}
+
+
+@pytest.fixture(autouse=True)
+def fresh_session(app):
+    """Tests share one app context. MySQL, unlike SQLite, needs a new session each."""
+    if TEST_DATABASE_URL:
+        _db.session.remove()
+    yield
+    if TEST_DATABASE_URL:
+        _db.session.remove()
 
 
 @pytest.fixture(scope='session')

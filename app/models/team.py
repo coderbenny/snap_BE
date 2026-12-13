@@ -1,6 +1,8 @@
 import secrets
 import uuid
 
+from sqlalchemy.dialects.mysql import DATETIME
+
 from app.extensions import db
 from app.utils.time import utcnow
 
@@ -63,7 +65,9 @@ class SharedSnippet(db.Model):
         db.ForeignKey('users.id', ondelete='SET NULL'),
         nullable=True,
     )
-    synced_at = db.Column(db.DateTime, nullable=False, default=utcnow)
+    synced_at = db.Column(
+        db.DateTime().with_variant(DATETIME(fsp=6), 'mysql'), nullable=False, default=utcnow
+    )
     created_at = db.Column(db.DateTime, nullable=False, default=utcnow)
     deleted_at = db.Column(db.DateTime, nullable=True)
 
