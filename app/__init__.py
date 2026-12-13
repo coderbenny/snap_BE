@@ -4,6 +4,7 @@ import uuid
 
 import structlog
 from flask import Flask, g, request
+from werkzeug.middleware.proxy_fix import ProxyFix
 
 from app.config import config_by_name
 from app.extensions import db, limiter, migrate, sock
@@ -18,6 +19,9 @@ def create_app(config_name=None):
 
     app = Flask(__name__)
     app.config.from_object(config_by_name[config_name])
+    # nginx is the only thing that reaches gunicorn (loopback), and it sends the
+    # client address in X-Forwarded-For. Trust exactly that one hop (F-04).
+    app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1)
 
     configure_logging(debug=app.debug)
     _init_sentry(app)

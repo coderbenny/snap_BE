@@ -1,3 +1,5 @@
+import unicodedata
+
 from flask import Blueprint, g, request
 from marshmallow import ValidationError
 
@@ -27,6 +29,18 @@ _reset_schema = ResetPasswordSchema()
 _verify_schema = VerifyEmailSchema()
 
 
+def _login_account_key() -> str:
+    """Rate limit key for the account a login request is aimed at."""
+    body = request.get_json(silent=True)
+    email = body.get('email') if isinstance(body, dict) else None
+    if not isinstance(email, str):
+        return ''
+    # MySQL's default collation ignores case and accents, so variants of one
+    # address reach the same account and must share a bucket.
+    decomposed = unicodedata.normalize('NFKD', email.strip())
+    return ''.join(c for c in decomposed if not unicodedata.combining(c)).casefold()
+
+
 @auth_bp.post('/register')
 @limiter.limit('10 per minute')
 def register():
@@ -47,6 +61,12 @@ def register():
 
 @auth_bp.post('/login')
 @limiter.limit('10 per minute')
+# Failed passwords per account, whatever address they come from (F-04).
+@limiter.limit(
+    '5 per minute',
+    key_func=_login_account_key,
+    deduct_when=lambda response: response.status_code == 401,
+)
 def login():
     try:
         data = _login_schema.load(request.get_json(silent=True) or {})
