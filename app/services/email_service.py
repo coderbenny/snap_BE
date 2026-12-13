@@ -259,9 +259,11 @@ def _base(title: str, preview: str, accent: str, body: str, to_email: str = '') 
                       &copy; 2025 Snapit &nbsp;&middot;&nbsp;
                       <a href="https://snapit.ink" style="color:#94A3B8;text-decoration:underline;">
                         Website</a>&nbsp;&middot;&nbsp;
-                      <a href="https://snapit.ink/dashboard" style="color:#94A3B8;text-decoration:underline;">
+                      <a href="https://snapit.ink/dashboard"
+                         style="color:#94A3B8;text-decoration:underline;">
                         Dashboard</a>&nbsp;&middot;&nbsp;
-                      <a href="mailto:support@snapit.ink" style="color:#94A3B8;text-decoration:underline;">
+                      <a href="mailto:support@snapit.ink"
+                         style="color:#94A3B8;text-decoration:underline;">
                         Support</a>
                     </p>
                   </td>
@@ -381,7 +383,8 @@ def _security_box(text: str) -> str:
         f'border-left:3px solid #CBD5E1;padding:13px 16px;">'
         f'<p style="margin:0;font-family:{_FONT};font-size:13px;'
         f'color:#475569;line-height:1.65;">'
-        f'<span style="font-weight:600;color:#334155;">&#128274;&nbsp; Security note&nbsp;&nbsp;</span>'
+        '<span style="font-weight:600;color:#334155;">'
+        '&#128274;&nbsp; Security note&nbsp;&nbsp;</span>'
         f'{text}</p>'
         f'</td></tr></table>'
     )
@@ -473,7 +476,8 @@ def _render_welcome(email: str) -> str:
     )
     return _base(
         'Welcome to Snapit',
-        'Your account is confirmed. Download the app and start syncing your clipboard across every device.',
+        'Your account is confirmed. Download the app and start syncing '
+        'your clipboard across every device.',
         ACCENT,
         body,
         email,
@@ -577,7 +581,8 @@ def _render_payment_failed(email: str) -> str:
             'Update your payment method to keep your plan active.'
         )
         + _warning_box(
-            f'<strong style="color:#7F1D1D;">If not resolved within 7 days</strong>, '
+            '<strong style="color:#7F1D1D;">If not resolved within 7 days</strong>, '
+            ''
             'your account will move to the free plan and cross-device sync will stop.',
             ACCENT,
         )
@@ -645,7 +650,8 @@ def _render_subscription_cancelled(email: str) -> str:
         + _feature_list(
             [
                 '<strong>Your account is preserved</strong> — all your existing clips are safe',
-                '<strong>Local history still works</strong> — clipboard history on each device continues',
+                '<strong>Local history still works</strong> '
+                '— clipboard history on each device continues',
                 '<strong>Resubscribe any time</strong> — pick up exactly where you left off',
             ],
             ACCENT,
@@ -653,7 +659,8 @@ def _render_subscription_cancelled(email: str) -> str:
         + _btn('https://snapit.ink/billing', 'Resubscribe', ACCENT)
         + _divider()
         + _p(
-            "Cancelled by mistake or changed your mind? Reply to this email and we'll sort it out right away.",
+            "Cancelled by mistake or changed your mind? "
+            "Reply to this email and we'll sort it out right away.",
             small=True,
             color='#94A3B8',
         )

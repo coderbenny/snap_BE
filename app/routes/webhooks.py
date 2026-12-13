@@ -4,6 +4,7 @@ import logging
 from flask import Blueprint, request
 
 from app.services.billing_service import BillingService
+from app.services.webhook_service import WebhookService
 from app.utils.errors import bad_request
 
 logger = logging.getLogger(__name__)
@@ -28,9 +29,9 @@ def paystack_webhook():
     event_type = payload.get('event', '')
     data = payload.get('data') or {}
     try:
-        BillingService.handle_event(event_type, data)
+        WebhookService.process(raw_body, event_type, data)
     except Exception:
-        logger.exception('Paystack webhook: unhandled error for event=%s', event_type)
+        logger.exception('Paystack webhook: failed to process event=%s', event_type)
+        return {'status': 'error'}, 500  # non-2xx makes Paystack redeliver
 
-    # Always 200 — Paystack retries on non-2xx.
     return {'status': 'ok'}, 200
