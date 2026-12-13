@@ -21,12 +21,18 @@ def limited_client(app, monkeypatch):
     monkeypatch.setattr(TestingConfig, 'RATELIMIT_ENABLED', True)
     was_enabled = limiter.enabled
     limited = create_app('testing')
+    # An in-memory SQLite database belongs to one app; any other database is the
+    # suite's own, so its tables must be left alone.
+    own_database = limited.config['SQLALCHEMY_DATABASE_URI'] == 'sqlite:///:memory:'
     with limited.app_context():
-        db.create_all()
+        if own_database:
+            db.create_all()
         limiter.reset()
         yield limited.test_client()
         limiter.reset()
-        db.drop_all()
+        if own_database:
+            db.drop_all()
+        db.session.remove()
     limiter.enabled = was_enabled
 
 

@@ -12,6 +12,8 @@ class User(db.Model):
     id = db.Column(db.String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
     email = db.Column(db.String(255), unique=True, nullable=False, index=True)
     password_hash = db.Column(db.String(255), nullable=False)
+    # Last change number handed out for this user's clips (sync cursor).
+    sync_seq = db.Column(db.BigInteger, nullable=False, default=0, server_default='0')
     plan_tier = db.Column(
         db.Enum('free', 'pro', 'pro_ai', 'team', name='plan_tier'),
         nullable=False,

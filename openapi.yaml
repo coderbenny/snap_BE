@@ -258,7 +258,10 @@ paths:
           required: false
           schema:
             type: integer
-            description: Unix timestamp — returns items synced after this point
+            description: >
+              The next_since value of an earlier pull; returns changes after it.
+              Treat it as opaque. A Unix ms timestamp saved by an older client is
+              still accepted.
         - name: limit
           in: query
           required: false

@@ -37,7 +37,7 @@ def pull():
             if since < 0:
                 raise ValueError
         except ValueError:
-            return bad_request("'since' must be a non-negative integer (Unix ms)")
+            return bad_request("'since' must be a non-negative integer")
 
     try:
         limit = int(limit_raw)
@@ -46,13 +46,13 @@ def pull():
     except ValueError:
         return bad_request(f"'limit' must be an integer between 1 and {_MAX_LIMIT}")
 
-    items, has_more = SyncService.pull(g.current_user, since, limit)
+    items, has_more, next_since = SyncService.pull(g.current_user, since, limit)
     SyncService.update_device_last_seen(g.current_user, device_id)
 
     return {
         'items': [_serialize(item) for item in items],
         'has_more': has_more,
-        'next_since': to_unix_ms(items[-1].synced_at) if items else (since or 0),
+        'next_since': next_since,
     }
 
 
