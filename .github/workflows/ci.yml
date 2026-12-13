@@ -2,9 +2,18 @@ name: CI
 
 on:
   pull_request:
-    branches: [develop, main]
+    branches: [dev, main]
   push:
-    branches: [develop]
+    branches: [dev, main]
+  # deploy.yml runs these before it builds anything.
+  workflow_call:
+
+permissions:
+  contents: read
+
+env:
+  SECRET_KEY: ci-test-secret-key
+  APP_VERSION: 0.1.0
 
 jobs:
   lint-and-test:
@@ -28,6 +37,49 @@ jobs:
       - name: Run tests
         env:
           FLASK_ENV: testing
-          SECRET_KEY: ci-test-secret-key
-          APP_VERSION: 0.1.0
         run: pytest tests/ -v --tb=short
+
+  mysql:
+    runs-on: ubuntu-latest
+
+    services:
+      mysql:
+        image: mysql:8.0
+        env:
+          MYSQL_ALLOW_EMPTY_PASSWORD: 'yes'
+          MYSQL_DATABASE: snap_test
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd "mysqladmin ping -h127.0.0.1"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 30
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: pip
+
+      - name: Install dependencies
+        run: pip install -r requirements-dev.txt
+
+      - name: Migrations up, down and up
+        env:
+          FLASK_ENV: development
+          DATABASE_URL: mysql+pymysql://root@127.0.0.1:3306/snap_migrations
+        run: |
+          mysql -h127.0.0.1 -uroot -e 'create database snap_migrations'
+          flask --app wsgi db upgrade
+          flask --app wsgi db downgrade -- -1
+          flask --app wsgi db upgrade
+
+      - name: Run tests on MySQL
+        env:
+          FLASK_ENV: testing
+          TEST_DATABASE_URL: mysql+pymysql://root@127.0.0.1:3306/snap_test
+        run: pytest tests/ --tb=short

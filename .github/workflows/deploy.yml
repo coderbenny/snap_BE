@@ -9,7 +9,12 @@ env:
   COMPOSE_PROJECT_NAME: snapit
 
 jobs:
+  # A failing check stops the release.
+  test:
+    uses: ./.github/workflows/ci.yml
+
   build-and-push:
+    needs: test
     runs-on: ubuntu-latest
     permissions:
       contents: read
